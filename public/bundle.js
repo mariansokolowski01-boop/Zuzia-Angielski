@@ -10133,6 +10133,257 @@ Zasady naszej wsp\xF3lnej przygody:
     return QUIZ_LISTENING_PRAISES[idx];
   };
 
+  // src/hooks/useSpeechMic.js
+  var checkPronunciationMatch = (spoken, target) => {
+    if (!spoken || !target) return false;
+    const cleanSpoken = spoken.toLowerCase().trim().replace(/[^a-z]/g, "");
+    const cleanTarget = target.toLowerCase().trim().replace(/[^a-z]/g, "");
+    if (!cleanSpoken || !cleanTarget) return false;
+    if (cleanSpoken === cleanTarget) return true;
+    if (cleanSpoken.includes(cleanTarget) || cleanTarget.includes(cleanSpoken)) return true;
+    let matches = 0;
+    const minLen = Math.min(cleanSpoken.length, cleanTarget.length);
+    const maxLen = Math.max(cleanSpoken.length, cleanTarget.length);
+    if (Math.abs(cleanSpoken.length - cleanTarget.length) > 2) return false;
+    for (let i = 0; i < minLen; i++) {
+      if (cleanSpoken[i] === cleanTarget[i]) matches++;
+    }
+    return matches / maxLen >= 0.6;
+  };
+  var mapRecognitionError = (errorCode) => {
+    switch (errorCode) {
+      case "not-allowed":
+      case "service-not-allowed":
+        return {
+          type: "error",
+          reason: "permission",
+          message: "Brak dost\u0119pu do mikrofonu! Kliknij ikon\u0119 k\u0142\xF3dki lub mikrofonu obok adresu strony i wybierz \u201EZezwalaj\u201D (sprawd\u017A te\u017C ustawienia prywatno\u015Bci mikrofonu w urz\u0105dzeniu)."
+        };
+      case "audio-capture":
+        return {
+          type: "error",
+          reason: "no-mic",
+          message: "Nie wykryto dzia\u0142aj\u0105cego mikrofonu. Upewnij si\u0119, \u017Ce mikrofon jest pod\u0142\u0105czony i w\u0142\u0105czony."
+        };
+      case "network":
+        return {
+          type: "error",
+          reason: "network",
+          message: "Przegl\u0105darka nie mo\u017Ce po\u0142\u0105czy\u0107 si\u0119 z us\u0142ug\u0105 rozpoznawania mowy (np. Brave i Opera cz\u0119sto j\u0105 blokuj\u0105). Najlepiej dzia\u0142a Google Chrome, Edge lub Safari."
+        };
+      case "no-speech":
+        return { type: "retry", recognizedText: "" };
+      default:
+        return {
+          type: "error",
+          reason: errorCode || "unknown",
+          message: "Mikrofon przerwa\u0142 dzia\u0142anie. Spr\xF3buj klikn\u0105\u0107 jeszcze raz lub otw\xF3rz gr\u0119 w Google Chrome / Edge."
+        };
+    }
+  };
+  var useSpeechMic = ({ onSuccess } = {}) => {
+    const [isListening, setIsListening] = useState(false);
+    const [speechFeedback, setSpeechFeedback] = useState(null);
+    const [recognizedText, setRecognizedText] = useState("");
+    const [countdown, setCountdown] = useState(5);
+    const recognitionRef = useRef(null);
+    const sessionIdRef = useRef(0);
+    const timerRef = useRef(null);
+    const countdownIntervalRef = useRef(null);
+    const onSuccessRef = useRef(onSuccess);
+    onSuccessRef.current = onSuccess;
+    const clearTimers = () => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (countdownIntervalRef.current) {
+        clearInterval(countdownIntervalRef.current);
+        countdownIntervalRef.current = null;
+      }
+    };
+    const detachAndAbortCurrent = () => {
+      const prev = recognitionRef.current;
+      recognitionRef.current = null;
+      if (prev) {
+        prev.onstart = null;
+        prev.onresult = null;
+        prev.onerror = null;
+        prev.onend = null;
+        try {
+          prev.abort();
+        } catch (e2) {
+          try {
+            prev.stop();
+          } catch (e22) {
+          }
+        }
+      }
+    };
+    const stopListening = useCallback(() => {
+      sessionIdRef.current += 1;
+      clearTimers();
+      detachAndAbortCurrent();
+      setIsListening(false);
+    }, []);
+    const clearFeedback = useCallback(() => {
+      setSpeechFeedback(null);
+      setRecognizedText("");
+    }, []);
+    const startListening = useCallback((targetWordEnglish) => {
+      sessionIdRef.current += 1;
+      const mySessionId = sessionIdRef.current;
+      clearTimers();
+      detachAndAbortCurrent();
+      setSpeechFeedback(null);
+      setRecognizedText("");
+      setCountdown(5);
+      if (typeof window === "undefined") return;
+      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SpeechRec) {
+        setIsListening(false);
+        setSpeechFeedback({
+          type: "error",
+          reason: "unsupported",
+          message: "Ta przegl\u0105darka nie obs\u0142uguje mikrofonu do rozpoznawania mowy (np. Firefox). Otw\xF3rz gr\u0119 w Google Chrome lub Microsoft Edge \u2013 albo powtarzaj g\u0142o\u015Bno bez mikrofonu!"
+        });
+        return;
+      }
+      speechService.stop();
+      let startedAt = 0;
+      let hasResult = false;
+      let hasError = false;
+      try {
+        const recognition = new SpeechRec();
+        recognition.lang = "en-US";
+        recognition.interimResults = false;
+        recognition.maxAlternatives = 3;
+        recognitionRef.current = recognition;
+        recognition.onstart = () => {
+          if (sessionIdRef.current !== mySessionId) return;
+          startedAt = Date.now();
+          setIsListening(true);
+          let timeLeft = 5;
+          countdownIntervalRef.current = setInterval(() => {
+            if (sessionIdRef.current !== mySessionId) return;
+            timeLeft -= 1;
+            setCountdown(Math.max(timeLeft, 0));
+            if (timeLeft <= 0) {
+              clearInterval(countdownIntervalRef.current);
+              countdownIntervalRef.current = null;
+            }
+          }, 1e3);
+          timerRef.current = setTimeout(() => {
+            if (sessionIdRef.current !== mySessionId) return;
+            clearTimers();
+            try {
+              recognition.stop();
+            } catch (e2) {
+              setIsListening(false);
+            }
+          }, 5500);
+        };
+        recognition.onresult = (event) => {
+          if (sessionIdRef.current !== mySessionId) return;
+          hasResult = true;
+          clearTimers();
+          sessionIdRef.current += 1;
+          detachAndAbortCurrent();
+          setIsListening(false);
+          const resultList = event.results?.[0];
+          const alternatives = [];
+          if (resultList) {
+            for (let i = 0; i < resultList.length; i++) {
+              if (resultList[i]?.transcript) {
+                alternatives.push(resultList[i].transcript);
+              }
+            }
+          }
+          const primaryTranscript = alternatives[0] || "";
+          const matchedTranscript = alternatives.find(
+            (alt) => checkPronunciationMatch(alt, targetWordEnglish)
+          );
+          setRecognizedText(matchedTranscript || primaryTranscript);
+          if (matchedTranscript) {
+            const praise = getRandomPraise();
+            setSpeechFeedback({
+              type: "success",
+              text: praise.text,
+              recognizedText: matchedTranscript
+            });
+            audioEffects.playCorrect();
+            speechService.speakPolish(praise.text, praise.audio);
+            onSuccessRef.current?.(praise);
+          } else {
+            setSpeechFeedback({
+              type: "retry",
+              recognizedText: primaryTranscript
+            });
+            audioEffects.playGentleOops();
+          }
+        };
+        recognition.onerror = (event) => {
+          if (sessionIdRef.current !== mySessionId) return;
+          hasError = true;
+          clearTimers();
+          sessionIdRef.current += 1;
+          detachAndAbortCurrent();
+          setIsListening(false);
+          if (event?.error === "aborted") {
+            setSpeechFeedback({ type: "retry", recognizedText: "" });
+            return;
+          }
+          setSpeechFeedback(mapRecognitionError(event?.error));
+        };
+        recognition.onend = () => {
+          if (sessionIdRef.current !== mySessionId) return;
+          clearTimers();
+          recognitionRef.current = null;
+          setIsListening(false);
+          if (!hasResult && !hasError) {
+            const elapsed = startedAt ? Date.now() - startedAt : 0;
+            if (elapsed < 600) {
+              setSpeechFeedback({
+                type: "error",
+                reason: "closed-fast",
+                message: "Mikrofon wy\u0142\u0105czy\u0142 si\u0119 od razu po starcie. Sprawd\u017A zgod\u0119 na mikrofon (k\u0142\xF3dka przy adresie strony) i upewnij si\u0119, \u017Ce u\u017Cywasz Chrome, Edge lub Safari (przegl\u0105darki Brave/Opera i tryb prywatny cz\u0119sto blokuj\u0105 mikrofon)."
+              });
+            } else {
+              setSpeechFeedback({ type: "retry", recognizedText: "" });
+            }
+          }
+        };
+        recognition.start();
+      } catch (e2) {
+        if (sessionIdRef.current !== mySessionId) return;
+        clearTimers();
+        recognitionRef.current = null;
+        setIsListening(false);
+        setSpeechFeedback({
+          type: "error",
+          reason: "exception",
+          message: "Nie uda\u0142o si\u0119 uruchomi\u0107 mikrofonu w tej przegl\u0105darce. Sprawd\u017A uprawnienia mikrofonu lub otw\xF3rz gr\u0119 w Google Chrome / Edge."
+        });
+      }
+    }, []);
+    useEffect(() => {
+      return () => {
+        sessionIdRef.current += 1;
+        clearTimers();
+        detachAndAbortCurrent();
+      };
+    }, []);
+    return {
+      isListening,
+      countdown,
+      speechFeedback,
+      recognizedText,
+      startListening,
+      stopListening,
+      clearFeedback
+    };
+  };
+
   // src/components/stage/Step1StoryLearn.jsx
   var Step1StoryLearn = ({
     stage,
@@ -10147,106 +10398,38 @@ Zasady naszej wsp\xF3lnej przygody:
     const [storyAutoplayBlocked, setStoryAutoplayBlocked] = useState(false);
     const words = stage.words;
     const currentWord = words[selectedWordIndex];
-    const [isListening, setIsListening] = useState(false);
-    const [speechFeedback, setSpeechFeedback] = useState(null);
-    const [recognizedText, setRecognizedText] = useState("");
-    const [countdown, setCountdown] = useState(5);
-    const recognitionRef = useRef(null);
-    const timerRef = useRef(null);
-    const countdownIntervalRef = useRef(null);
-    const checkPronunciationMatch2 = (spoken, target) => {
-      if (!spoken || !target) return false;
-      const cleanSpoken = spoken.toLowerCase().trim().replace(/[^a-z]/g, "");
-      const cleanTarget = target.toLowerCase().trim().replace(/[^a-z]/g, "");
-      if (cleanSpoken === cleanTarget) return true;
-      if (cleanSpoken.includes(cleanTarget) || cleanTarget.includes(cleanSpoken)) return true;
-      let matches = 0;
-      const minLen = Math.min(cleanSpoken.length, cleanTarget.length);
-      const maxLen = Math.max(cleanSpoken.length, cleanTarget.length);
-      if (Math.abs(cleanSpoken.length - cleanTarget.length) > 2) return false;
-      for (let i = 0; i < minLen; i++) {
-        if (cleanSpoken[i] === cleanTarget[i]) matches++;
+    const autoMicTimerRef = useRef(null);
+    const {
+      isListening,
+      countdown,
+      speechFeedback,
+      recognizedText,
+      startListening,
+      stopListening,
+      clearFeedback
+    } = useSpeechMic();
+    const cancelPendingAutoMic = () => {
+      if (autoMicTimerRef.current) {
+        clearTimeout(autoMicTimerRef.current);
+        autoMicTimerRef.current = null;
       }
-      return matches / maxLen >= 0.6;
     };
-    const stopListening = () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-      if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
-      if (recognitionRef.current) {
-        try {
-          recognitionRef.current.stop();
-        } catch (e2) {
-        }
-      }
-      setIsListening(false);
-    };
-    const startListening = () => {
-      stopListening();
-      setSpeechFeedback(null);
-      setRecognizedText("");
-      setCountdown(5);
-      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SpeechRec) {
-        setSpeechFeedback("unsupported");
-        return;
-      }
-      try {
-        const recognition = new SpeechRec();
-        recognition.lang = "en-US";
-        recognition.interimResults = false;
-        recognition.maxAlternatives = 3;
-        recognitionRef.current = recognition;
-        recognition.onstart = () => {
-          setIsListening(true);
-          audioEffects.playPop();
-          let timeLeft = 5;
-          countdownIntervalRef.current = setInterval(() => {
-            timeLeft -= 1;
-            setCountdown(timeLeft);
-            if (timeLeft <= 0) {
-              clearInterval(countdownIntervalRef.current);
-            }
-          }, 1e3);
-          timerRef.current = setTimeout(() => {
-            stopListening();
-          }, 5e3);
-        };
-        recognition.onresult = (event) => {
-          stopListening();
-          const transcript = event.results[0][0].transcript;
-          setRecognizedText(transcript);
-          const isMatch = checkPronunciationMatch2(transcript, currentWord.english);
-          if (isMatch) {
-            const praise = getRandomPraise();
-            setSpeechFeedback({ type: "success", text: praise.text });
-            audioEffects.playCorrect();
-            speechService.speakPolish(praise.text, praise.audio);
-          } else {
-            setSpeechFeedback({ type: "retry" });
-            audioEffects.playGentleOops();
-          }
-        };
-        recognition.onerror = () => {
-          stopListening();
-          setSpeechFeedback("retry");
-        };
-        recognition.onend = () => {
-          setIsListening(false);
-        };
-        recognition.start();
-      } catch (e2) {
-        setIsListening(false);
-        setSpeechFeedback("retry");
+    const handleManualStartMic = () => {
+      cancelPendingAutoMic();
+      if (currentWord) {
+        startListening(currentWord.english);
       }
     };
     const handlePlayWordWithAutoMic = async (slow = false) => {
+      cancelPendingAutoMic();
       stopListening();
-      setSpeechFeedback(null);
+      clearFeedback();
       audioEffects.playPop();
+      const targetEnglish = currentWord.english;
       await speechService.speakEnglish(currentWord.english, currentWord.audioFile, slow);
-      setTimeout(() => {
-        startListening();
-      }, 250);
+      autoMicTimerRef.current = setTimeout(() => {
+        startListening(targetEnglish);
+      }, 300);
     };
     const handlePlayStoryIntro = async (playEffect = false) => {
       if (playEffect) {
@@ -10303,25 +10486,27 @@ Zasady naszej wsp\xF3lnej przygody:
       };
     }, [stage.id]);
     useEffect(() => {
+      cancelPendingAutoMic();
       stopListening();
-      setSpeechFeedback(null);
-      setRecognizedText("");
+      clearFeedback();
       if (!currentWord || isPlayingStoryIntro || storyAutoplayBlocked) return;
       let isCancelled = false;
+      const targetEnglish = currentWord.english;
       const timer = setTimeout(async () => {
         if (isCancelled) return;
         await speechService.speakEnglish(currentWord.english, currentWord.audioFile, false);
         if (!isCancelled) {
-          setTimeout(() => {
+          autoMicTimerRef.current = setTimeout(() => {
             if (!isCancelled) {
-              startListening();
+              startListening(targetEnglish);
             }
-          }, 250);
+          }, 300);
         }
       }, 350);
       return () => {
         isCancelled = true;
         clearTimeout(timer);
+        cancelPendingAutoMic();
         stopListening();
         speechService.stop();
       };
@@ -10438,12 +10623,12 @@ Zasady naszej wsp\xF3lnej przygody:
       "button",
       {
         type: "button",
-        onClick: startListening,
+        onClick: handleManualStartMic,
         className: "w-full py-3 px-4 rounded-2xl bg-red-500 hover:bg-red-600 text-white font-black text-sm sm:text-base font-story shadow-wood flex items-center justify-center gap-2 border-2 border-red-300 active:scale-95 transition-all cursor-pointer"
       },
       /* @__PURE__ */ esm_index_production_default.createElement("span", { className: "text-xl" }, "\u{1F3A4}"),
       /* @__PURE__ */ esm_index_production_default.createElement("span", null, "Naci\u015Bnij, by powt\xF3rzy\u0107 na g\u0142os")
-    )), speechFeedback?.type === "success" && /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "w-full py-2.5 px-3 rounded-2xl bg-emerald-100 text-emerald-950 font-black text-sm border-2 border-emerald-400 flex items-center justify-center gap-2 animate-bounce" }, /* @__PURE__ */ esm_index_production_default.createElement(Check, { className: "w-5 h-5 text-emerald-600" }), /* @__PURE__ */ esm_index_production_default.createElement("span", null, speechFeedback.text), recognizedText && /* @__PURE__ */ esm_index_production_default.createElement("span", { className: "font-mono text-xs opacity-75 font-normal" }, '("', recognizedText, '")')), speechFeedback?.type === "retry" && /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "w-full py-2.5 px-3 rounded-2xl bg-amber-100 text-amber-950 font-bold text-xs sm:text-sm border-2 border-amber-300 flex items-center justify-center gap-1.5" }, /* @__PURE__ */ esm_index_production_default.createElement(FoxIcon, { className: "w-4 h-4 text-orange-600" }), /* @__PURE__ */ esm_index_production_default.createElement("span", null, "Spr\xF3buj jeszcze raz! \u{1F98A} Powiedz g\u0142o\u015Bno: ", /* @__PURE__ */ esm_index_production_default.createElement("strong", null, currentWord.english))), speechFeedback === "unsupported" && /* @__PURE__ */ esm_index_production_default.createElement("p", { className: "text-[11px] text-stone-500 italic" }, "(Twoja przegl\u0105darka nie obs\u0142uguje mikrofonu, ale mo\u017Cesz powtarza\u0107 za lektork\u0105!)"))), /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "flex items-center justify-between w-full max-w-lg mt-5 gap-3" }, /* @__PURE__ */ esm_index_production_default.createElement(
+    )), speechFeedback?.type === "success" && /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "w-full py-2.5 px-3 rounded-2xl bg-emerald-100 text-emerald-950 font-black text-sm border-2 border-emerald-400 flex items-center justify-center gap-2 animate-bounce" }, /* @__PURE__ */ esm_index_production_default.createElement(Check, { className: "w-5 h-5 text-emerald-600" }), /* @__PURE__ */ esm_index_production_default.createElement("span", null, speechFeedback.text), recognizedText && /* @__PURE__ */ esm_index_production_default.createElement("span", { className: "font-mono text-xs opacity-75 font-normal" }, '("', recognizedText, '")')), speechFeedback?.type === "retry" && /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "w-full py-2.5 px-3 rounded-2xl bg-amber-100 text-amber-950 font-bold text-xs sm:text-sm border-2 border-amber-300 flex items-center justify-center gap-1.5 flex-wrap" }, /* @__PURE__ */ esm_index_production_default.createElement(FoxIcon, { className: "w-4 h-4 text-orange-600 shrink-0" }), /* @__PURE__ */ esm_index_production_default.createElement("span", null, "Spr\xF3buj jeszcze raz! \u{1F98A} Powiedz g\u0142o\u015Bno: ", /* @__PURE__ */ esm_index_production_default.createElement("strong", null, currentWord.english)), recognizedText && /* @__PURE__ */ esm_index_production_default.createElement("span", { className: "font-mono text-[11px] opacity-75" }, '("', recognizedText, '")')), speechFeedback?.type === "error" && /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "w-full py-2.5 px-3 rounded-2xl bg-rose-50 text-rose-900 font-bold text-xs border-2 border-rose-200 text-center" }, "\u26A0\uFE0F ", speechFeedback.message))), /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "flex items-center justify-between w-full max-w-lg mt-5 gap-3" }, /* @__PURE__ */ esm_index_production_default.createElement(
       "button",
       {
         type: "button",
@@ -10565,21 +10750,6 @@ Zasady naszej wsp\xF3lnej przygody:
   };
 
   // src/components/stage/Step3Quiz.jsx
-  var checkPronunciationMatch = (spoken, target) => {
-    if (!spoken || !target) return false;
-    const cleanSpoken = spoken.toLowerCase().trim().replace(/[^a-z]/g, "");
-    const cleanTarget = target.toLowerCase().trim().replace(/[^a-z]/g, "");
-    if (cleanSpoken === cleanTarget) return true;
-    if (cleanSpoken.includes(cleanTarget) || cleanTarget.includes(cleanSpoken)) return true;
-    let matches = 0;
-    const minLen = Math.min(cleanSpoken.length, cleanTarget.length);
-    const maxLen = Math.max(cleanSpoken.length, cleanTarget.length);
-    if (Math.abs(cleanSpoken.length - cleanTarget.length) > 2) return false;
-    for (let i = 0; i < minLen; i++) {
-      if (cleanSpoken[i] === cleanTarget[i]) matches++;
-    }
-    return matches / maxLen >= 0.6;
-  };
   var Step3Quiz = ({ stage, onCompleteStep3, onBackToStep2 }) => {
     const words = stage.words;
     const [quizMode, setQuizMode] = useState("speaking");
@@ -10591,103 +10761,51 @@ Zasady naszej wsp\xF3lnej przygody:
     const [options, setOptions] = useState([]);
     const [listeningPraiseText, setListeningPraiseText] = useState("");
     const [speakingScore, setSpeakingScore] = useState(0);
-    const [isListeningMic, setIsListeningMic] = useState(false);
-    const [speechFeedback, setSpeechFeedback] = useState(null);
-    const [recognizedText, setRecognizedText] = useState("");
-    const [countdown, setCountdown] = useState(5);
     const [speakingPraiseText, setSpeakingPraiseText] = useState("");
-    const recognitionRef = useRef(null);
-    const timerRef = useRef(null);
-    const countdownIntervalRef = useRef(null);
+    const autoMicTimerRef = useRef(null);
+    const {
+      isListening: isListeningMic,
+      countdown,
+      speechFeedback,
+      recognizedText,
+      startListening,
+      stopListening: stopMic,
+      clearFeedback
+    } = useSpeechMic({
+      onSuccess: (praise) => {
+        setSpeakingPraiseText(praise.text);
+        setSpeakingScore((prev) => prev + 1);
+      }
+    });
+    const cancelPendingAutoMic = () => {
+      if (autoMicTimerRef.current) {
+        clearTimeout(autoMicTimerRef.current);
+        autoMicTimerRef.current = null;
+      }
+    };
     const switchMode = (newMode) => {
+      cancelPendingAutoMic();
       stopMic();
+      clearFeedback();
       speechService.stop();
       setQuizMode(newMode);
       setCurrentQIndex(0);
       setIsAnswered(false);
       setSelectedWordId(null);
-      setSpeechFeedback(null);
-      setRecognizedText("");
     };
-    const stopMic = () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-      if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
-      if (recognitionRef.current) {
-        try {
-          recognitionRef.current.stop();
-        } catch (e2) {
-        }
-      }
-      setIsListeningMic(false);
-    };
-    const startMic = () => {
-      stopMic();
-      setSpeechFeedback(null);
-      setRecognizedText("");
-      setCountdown(5);
-      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SpeechRec) {
-        setSpeechFeedback("unsupported");
-        return;
-      }
-      try {
-        const recognition = new SpeechRec();
-        recognition.lang = "en-US";
-        recognition.interimResults = false;
-        recognition.maxAlternatives = 3;
-        recognitionRef.current = recognition;
-        recognition.onstart = () => {
-          setIsListeningMic(true);
-          audioEffects.playPop();
-          let timeLeft = 5;
-          countdownIntervalRef.current = setInterval(() => {
-            timeLeft -= 1;
-            setCountdown(timeLeft);
-            if (timeLeft <= 0) {
-              clearInterval(countdownIntervalRef.current);
-            }
-          }, 1e3);
-          timerRef.current = setTimeout(() => {
-            stopMic();
-          }, 5e3);
-        };
-        recognition.onresult = (event) => {
-          stopMic();
-          const transcript = event.results[0][0].transcript;
-          setRecognizedText(transcript);
-          const isMatch = checkPronunciationMatch(transcript, targetWord.english);
-          if (isMatch) {
-            const praise = getRandomPraise();
-            setSpeakingPraiseText(praise.text);
-            setSpeechFeedback("success");
-            audioEffects.playCorrect();
-            setSpeakingScore((prev) => prev + 1);
-            speechService.speakPolish(praise.text, praise.audio);
-          } else {
-            setSpeechFeedback("retry");
-            audioEffects.playGentleOops();
-          }
-        };
-        recognition.onerror = () => {
-          stopMic();
-          setSpeechFeedback("retry");
-        };
-        recognition.onend = () => {
-          setIsListeningMic(false);
-        };
-        recognition.start();
-      } catch (e2) {
-        setIsListeningMic(false);
-        setSpeechFeedback("retry");
+    const handleManualStartMic = () => {
+      cancelPendingAutoMic();
+      if (targetWord) {
+        startListening(targetWord.english);
       }
     };
     useEffect(() => {
       if (!targetWord) return;
+      cancelPendingAutoMic();
       stopMic();
+      clearFeedback();
       setIsAnswered(false);
       setSelectedWordId(null);
-      setSpeechFeedback(null);
-      setRecognizedText("");
       if (quizMode === "listening") {
         const otherWords = words.filter((w) => w.id !== targetWord.id);
         const shuffledOthers = [...otherWords].sort(() => 0.5 - Math.random()).slice(0, 3);
@@ -10698,16 +10816,25 @@ Zasady naszej wsp\xF3lnej przygody:
         }, 350);
         return () => clearTimeout(timer);
       } else if (quizMode === "speaking") {
+        let isCancelled = false;
         const questionAudio = `/audio/questions/q_${targetWord.id}.mp3`;
         const questionText = `Zuziu, jak powiesz po angielsku: ${targetWord.polish}?`;
+        const targetEnglish = targetWord.english;
         const timer = setTimeout(async () => {
+          if (isCancelled) return;
           await speechService.speakPolish(questionText, questionAudio);
-          setTimeout(() => {
-            startMic();
-          }, 200);
+          if (!isCancelled) {
+            autoMicTimerRef.current = setTimeout(() => {
+              if (!isCancelled) {
+                startListening(targetEnglish);
+              }
+            }, 300);
+          }
         }, 350);
         return () => {
+          isCancelled = true;
           clearTimeout(timer);
+          cancelPendingAutoMic();
           stopMic();
           speechService.stop();
         };
@@ -10835,12 +10962,14 @@ Zasady naszej wsp\xF3lnej przygody:
       {
         type: "button",
         onClick: () => {
+          cancelPendingAutoMic();
           stopMic();
+          const targetEnglish = targetWord.english;
           speechService.speakPolish(
             `Zuziu, jak powiesz po angielsku: ${targetWord.polish}?`,
             `/audio/questions/q_${targetWord.id}.mp3`
           ).then(() => {
-            setTimeout(() => startMic(), 200);
+            autoMicTimerRef.current = setTimeout(() => startListening(targetEnglish), 300);
           });
         },
         className: "mt-3 text-xs font-bold text-orange-800 hover:text-orange-950 underline flex items-center gap-1 cursor-pointer"
@@ -10860,12 +10989,12 @@ Zasady naszej wsp\xF3lnej przygody:
       "button",
       {
         type: "button",
-        onClick: startMic,
+        onClick: handleManualStartMic,
         className: "w-full py-3.5 px-4 rounded-2xl bg-gradient-to-r from-red-500 to-fox-600 hover:from-red-600 hover:to-fox-700 text-white font-black text-base font-story shadow-wood flex items-center justify-center gap-2 border-2 border-red-300 active:scale-95 transition-all cursor-pointer animate-pulse"
       },
       /* @__PURE__ */ esm_index_production_default.createElement("span", { className: "text-xl" }, "\u{1F3A4}"),
       /* @__PURE__ */ esm_index_production_default.createElement("span", null, speechFeedback ? "Naci\u015Bnij, by powt\xF3rzy\u0107 odpowied\u017A" : "W\u0142\u0105cz mikrofon i odpowiedz")
-    )), speechFeedback === "success" && /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "w-full max-w-sm py-3 px-4 rounded-2xl bg-emerald-100 text-emerald-950 font-black text-sm sm:text-base border-2 border-emerald-400 flex items-center justify-center gap-2 animate-bounce mb-3" }, /* @__PURE__ */ esm_index_production_default.createElement(Check, { className: "w-5 h-5 text-emerald-600" }), /* @__PURE__ */ esm_index_production_default.createElement("span", null, speakingPraiseText || "Brawo Zuziu! Wspania\u0142a wymowa! \u{1F31F}")), speechFeedback === "retry" && /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "w-full max-w-sm py-3 px-4 rounded-2xl bg-amber-100 text-amber-950 font-bold text-xs sm:text-sm border-2 border-amber-300 flex flex-col items-center gap-1 mb-3" }, /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "flex items-center gap-1.5" }, /* @__PURE__ */ esm_index_production_default.createElement(FoxIcon, { className: "w-4 h-4 text-orange-600" }), /* @__PURE__ */ esm_index_production_default.createElement("span", null, "Spr\xF3buj jeszcze raz! \u{1F98A}")), /* @__PURE__ */ esm_index_production_default.createElement("span", null, "Po angielsku to: ", /* @__PURE__ */ esm_index_production_default.createElement("strong", { className: "text-orange-950 text-sm font-black" }, targetWord.english)), recognizedText && /* @__PURE__ */ esm_index_production_default.createElement("span", { className: "font-mono text-[11px] text-stone-600" }, 'Us\u0142yszano: "', recognizedText, '"')), /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "w-full max-w-sm mt-1" }, /* @__PURE__ */ esm_index_production_default.createElement(
+    )), speechFeedback?.type === "success" && /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "w-full max-w-sm py-3 px-4 rounded-2xl bg-emerald-100 text-emerald-950 font-black text-sm sm:text-base border-2 border-emerald-400 flex items-center justify-center gap-2 animate-bounce mb-3" }, /* @__PURE__ */ esm_index_production_default.createElement(Check, { className: "w-5 h-5 text-emerald-600" }), /* @__PURE__ */ esm_index_production_default.createElement("span", null, speakingPraiseText || speechFeedback.text || "Brawo Zuziu! Wspania\u0142a wymowa! \u{1F31F}")), speechFeedback?.type === "retry" && /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "w-full max-w-sm py-3 px-4 rounded-2xl bg-amber-100 text-amber-950 font-bold text-xs sm:text-sm border-2 border-amber-300 flex flex-col items-center gap-1 mb-3" }, /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "flex items-center gap-1.5" }, /* @__PURE__ */ esm_index_production_default.createElement(FoxIcon, { className: "w-4 h-4 text-orange-600" }), /* @__PURE__ */ esm_index_production_default.createElement("span", null, "Spr\xF3buj jeszcze raz! \u{1F98A}")), /* @__PURE__ */ esm_index_production_default.createElement("span", null, "Po angielsku to: ", /* @__PURE__ */ esm_index_production_default.createElement("strong", { className: "text-orange-950 text-sm font-black" }, targetWord.english)), recognizedText && /* @__PURE__ */ esm_index_production_default.createElement("span", { className: "font-mono text-[11px] text-stone-600" }, 'Us\u0142yszano: "', recognizedText, '"')), speechFeedback?.type === "error" && /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "w-full max-w-sm py-2.5 px-3 rounded-2xl bg-rose-50 text-rose-900 font-bold text-xs border-2 border-rose-200 text-center mb-3" }, "\u26A0\uFE0F ", speechFeedback.message), /* @__PURE__ */ esm_index_production_default.createElement("div", { className: "w-full max-w-sm mt-1" }, /* @__PURE__ */ esm_index_production_default.createElement(
       "button",
       {
         type: "button",

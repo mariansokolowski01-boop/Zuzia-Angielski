@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { ArrowLeft, ArrowRight, Sparkles, FoxIcon, Volume2, Check } from '../common/Icons';
+import { ArrowLeft, Sparkles, FoxIcon, Volume2, Check } from '../common/Icons';
 import { audioEffects } from '../../services/audioEffects';
 import { speechService } from '../../services/speechService';
-import { getRandomPraise } from '../../data/praisesData';
+import { useSpeechMic } from '../../hooks/useSpeechMic';
 
 export const Step1StoryLearn = ({
   stage,
@@ -18,135 +18,45 @@ export const Step1StoryLearn = ({
   const words = stage.words;
   const currentWord = words[selectedWordIndex];
 
-  // Stan rozpoznawania mowy mikrofonu
-  const [isListening, setIsListening] = useState(false);
-  const [speechFeedback, setSpeechFeedback] = useState(null); // 'success' | 'retry' | null
-  const [recognizedText, setRecognizedText] = useState('');
-  const [countdown, setCountdown] = useState(5);
+  const autoMicTimerRef = useRef(null);
 
-  const recognitionRef = useRef(null);
-  const timerRef = useRef(null);
-  const countdownIntervalRef = useRef(null);
+  const {
+    isListening,
+    countdown,
+    speechFeedback,
+    recognizedText,
+    startListening,
+    stopListening,
+    clearFeedback
+  } = useSpeechMic();
 
-  // Funkcja porównująca wymowę dziecka ze słówkiem docelowym z tolerancją
-  const checkPronunciationMatch = (spoken, target) => {
-    if (!spoken || !target) return false;
-    const cleanSpoken = spoken.toLowerCase().trim().replace(/[^a-z]/g, '');
-    const cleanTarget = target.toLowerCase().trim().replace(/[^a-z]/g, '');
-
-    if (cleanSpoken === cleanTarget) return true;
-    if (cleanSpoken.includes(cleanTarget) || cleanTarget.includes(cleanSpoken)) return true;
-
-    // Tolerancja dla drobnych literówek
-    let matches = 0;
-    const minLen = Math.min(cleanSpoken.length, cleanTarget.length);
-    const maxLen = Math.max(cleanSpoken.length, cleanTarget.length);
-    if (Math.abs(cleanSpoken.length - cleanTarget.length) > 2) return false;
-
-    for (let i = 0; i < minLen; i++) {
-      if (cleanSpoken[i] === cleanTarget[i]) matches++;
+  const cancelPendingAutoMic = () => {
+    if (autoMicTimerRef.current) {
+      clearTimeout(autoMicTimerRef.current);
+      autoMicTimerRef.current = null;
     }
-    return (matches / maxLen) >= 0.6;
   };
 
-  const stopListening = () => {
-    if (timerRef.current) clearTimeout(timerRef.current);
-    if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch (e) {}
-    }
-    setIsListening(false);
-  };
-
-  const startListening = () => {
-    stopListening();
-    setSpeechFeedback(null);
-    setRecognizedText('');
-    setCountdown(5);
-
-    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRec) {
-      setSpeechFeedback('unsupported');
-      return;
-    }
-
-    try {
-      const recognition = new SpeechRec();
-      recognition.lang = 'en-US';
-      recognition.interimResults = false;
-      recognition.maxAlternatives = 3;
-      recognitionRef.current = recognition;
-
-      recognition.onstart = () => {
-        setIsListening(true);
-        audioEffects.playPop();
-
-        // Licznik 5 sekund
-        let timeLeft = 5;
-        countdownIntervalRef.current = setInterval(() => {
-          timeLeft -= 1;
-          setCountdown(timeLeft);
-          if (timeLeft <= 0) {
-            clearInterval(countdownIntervalRef.current);
-          }
-        }, 1000);
-
-        // Automatyczne wyłączenie po 5 sekundach
-        timerRef.current = setTimeout(() => {
-          stopListening();
-        }, 5000);
-      };
-
-      recognition.onresult = (event) => {
-        stopListening();
-        const transcript = event.results[0][0].transcript;
-        setRecognizedText(transcript);
-
-        const isMatch = checkPronunciationMatch(transcript, currentWord.english);
-
-        if (isMatch) {
-          const praise = getRandomPraise();
-          setSpeechFeedback({ type: 'success', text: praise.text });
-          audioEffects.playCorrect();
-          // Lektorka Zofia wypowiada radosną pochwałę dla Zuzi!
-          speechService.speakPolish(praise.text, praise.audio);
-        } else {
-          setSpeechFeedback({ type: 'retry' });
-          audioEffects.playGentleOops();
-        }
-      };
-
-      recognition.onerror = () => {
-        stopListening();
-        setSpeechFeedback('retry');
-      };
-
-      recognition.onend = () => {
-        setIsListening(false);
-      };
-
-      recognition.start();
-    } catch (e) {
-      setIsListening(false);
-      setSpeechFeedback('retry');
+  const handleManualStartMic = () => {
+    cancelPendingAutoMic();
+    if (currentWord) {
+      startListening(currentWord.english);
     }
   };
 
   // Obsługa odtworzenia słówka z automatycznym włączeniem mikrofonu po zakończeniu
   const handlePlayWordWithAutoMic = async (slow = false) => {
+    cancelPendingAutoMic();
     stopListening();
-    setSpeechFeedback(null);
+    clearFeedback();
     audioEffects.playPop();
 
-    // 1. Lektor wymawia angielskie słówko
+    const targetEnglish = currentWord.english;
     await speechService.speakEnglish(currentWord.english, currentWord.audioFile, slow);
 
-    // 2. Automatycznie po zakończeniu wymowy włącza się mikrofon na 5 sekund!
-    setTimeout(() => {
-      startListening();
-    }, 250);
+    autoMicTimerRef.current = setTimeout(() => {
+      startListening(targetEnglish);
+    }, 300);
   };
 
   const handlePlayStoryIntro = async (playEffect = false) => {
@@ -215,13 +125,14 @@ export const Step1StoryLearn = ({
 
   // Automatyczne odczytanie słówka przez lektora od razu po pojawieniu się nowego słówka (po zakończeniu opowieści)
   useEffect(() => {
+    cancelPendingAutoMic();
     stopListening();
-    setSpeechFeedback(null);
-    setRecognizedText('');
+    clearFeedback();
 
     if (!currentWord || isPlayingStoryIntro || storyAutoplayBlocked) return;
 
     let isCancelled = false;
+    const targetEnglish = currentWord.english;
 
     // Krótkie opóźnienie (350ms) na płynną animację i gotowość komponentu
     const timer = setTimeout(async () => {
@@ -229,17 +140,18 @@ export const Step1StoryLearn = ({
       await speechService.speakEnglish(currentWord.english, currentWord.audioFile, false);
       if (!isCancelled) {
         // Po odczytaniu słówka automatycznie aktywujemy mikrofon, by Zuzia mogła powtórzyć
-        setTimeout(() => {
+        autoMicTimerRef.current = setTimeout(() => {
           if (!isCancelled) {
-            startListening();
+            startListening(targetEnglish);
           }
-        }, 250);
+        }, 300);
       }
     }, 350);
 
     return () => {
       isCancelled = true;
       clearTimeout(timer);
+      cancelPendingAutoMic();
       stopListening();
       speechService.stop();
     };
@@ -476,7 +388,7 @@ export const Step1StoryLearn = ({
               ) : (
                 <button
                   type="button"
-                  onClick={startListening}
+                  onClick={handleManualStartMic}
                   className="w-full py-3 px-4 rounded-2xl bg-red-500 hover:bg-red-600 text-white font-black text-sm sm:text-base font-story shadow-wood flex items-center justify-center gap-2 border-2 border-red-300 active:scale-95 transition-all cursor-pointer"
                 >
                   <span className="text-xl">🎤</span>
@@ -495,16 +407,17 @@ export const Step1StoryLearn = ({
             )}
 
             {speechFeedback?.type === 'retry' && (
-              <div className="w-full py-2.5 px-3 rounded-2xl bg-amber-100 text-amber-950 font-bold text-xs sm:text-sm border-2 border-amber-300 flex items-center justify-center gap-1.5">
-                <FoxIcon className="w-4 h-4 text-orange-600" />
+              <div className="w-full py-2.5 px-3 rounded-2xl bg-amber-100 text-amber-950 font-bold text-xs sm:text-sm border-2 border-amber-300 flex items-center justify-center gap-1.5 flex-wrap">
+                <FoxIcon className="w-4 h-4 text-orange-600 shrink-0" />
                 <span>Spróbuj jeszcze raz! 🦊 Powiedz głośno: <strong>{currentWord.english}</strong></span>
+                {recognizedText && <span className="font-mono text-[11px] opacity-75">("{recognizedText}")</span>}
               </div>
             )}
 
-            {speechFeedback === 'unsupported' && (
-              <p className="text-[11px] text-stone-500 italic">
-                (Twoja przeglądarka nie obsługuje mikrofonu, ale możesz powtarzać za lektorką!)
-              </p>
+            {speechFeedback?.type === 'error' && (
+              <div className="w-full py-2.5 px-3 rounded-2xl bg-rose-50 text-rose-900 font-bold text-xs border-2 border-rose-200 text-center">
+                ⚠️ {speechFeedback.message}
+              </div>
             )}
 
           </div>
